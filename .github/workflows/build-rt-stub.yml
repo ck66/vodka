@@ -1,6 +1,9 @@
 name: Build patched runtime (LARP_RT_STUB)
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
