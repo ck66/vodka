@@ -44,6 +44,9 @@ jobs:
       - name: Build portable Windows release (no installer)
         run: .\scripts\build-release.ps1 -SkipInstaller
 
+      - name: Pack tier-1.0 ray-query stub shaders and ambient defaults
+        run: python .\scripts\apply_rt_stub_package.py dist\vodka-win64.zip
+
       - name: Upload patched portable build
         uses: actions/upload-artifact@v4
         with:
