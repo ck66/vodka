@@ -1,0 +1,58 @@
+name: Build patched runtime (LARP_RT_STUB)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+
+      - name: Locate Windows SDK DXC and DXIL validator
+        run: |
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $compiler = Get-ChildItem "$kits\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $compiler) { throw 'Release DXC unavailable on this runner' }
+          $validator = Join-Path $compiler.DirectoryName 'dxil.dll'
+          if (-not (Test-Path -LiteralPath $validator)) { throw 'DXIL validator unavailable on this runner' }
+          "DXC=$($compiler.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LARP_DXIL=$validator" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "DXC=$($compiler.FullName)"
+
+      - name: Build portable Windows release (no installer)
+        run: .\scripts\build-release.ps1 -SkipInstaller
+
+      - name: Pack tier-1.0 ray-query stub shaders and ambient defaults
+        run: python .\scripts\apply_rt_stub_package.py dist\vodka-win64.zip
+
+      - name: Upload patched portable build
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-rt-stub-win64
+          path: |
+            dist/vodka-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

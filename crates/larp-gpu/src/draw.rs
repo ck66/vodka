@@ -4110,6 +4110,15 @@ const LIST_MOST: u32 = 1 << 14;
 /// end ([`crate::descriptor::Heap::end`]): when k < ceil((end - table) / 32).
 /// Found once for a table, so that no entry's test divides; past these, an
 /// entry has no record (`State::list_entry` names the null slot).
+#[inline]
+fn table_record(table: u64, in_heap: u32, k: u32) -> [u64; 4] {
+    if k < in_heap {
+        crate::descriptor::record_words(table + u64::from(k) * 32)
+    } else {
+        [0; 4]
+    }
+}
+
 fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
     u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
 }
@@ -5752,6 +5761,65 @@ macro_rules! once {
     }};
 }
 
+/// The stand-in's counts (larp port): the resolve's direct and indirect
+/// dispatches, the stand-ins recorded after them and those that found no
+/// image; logged every 5 s.
+static AMBIENT_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn ambient_count(which: usize) {
+    AMBIENT_COUNTS[which].fetch_add(1, Ordering::Relaxed);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    match *last {
+        Some(at) if now.duration_since(at).as_secs() < 5 => {}
+        Some(_) => {
+            *last = Some(now);
+            let [direct, indirect, ran, failed] = [0, 1, 2, 3].map(|i| AMBIENT_COUNTS[i].swap(0, Ordering::Relaxed));
+            tracing::info!(direct, indirect, ran, failed, "stand-in: the resolve's dispatches over 5 s");
+            let [[radiance_ran, radiance_failed], [air_ran, air_failed], [miss_ran, miss_failed]] =
+                [0, 1, 2].map(|r| [0, 1].map(|k| AMBIENT_ROLE_COUNTS[r][k].swap(0, Ordering::Relaxed)));
+            if radiance_ran + radiance_failed + air_ran + air_failed + miss_ran + miss_failed > 0 {
+                tracing::info!(
+                    radiance_ran,
+                    radiance_failed,
+                    air_ran,
+                    air_failed,
+                    miss_ran,
+                    miss_failed,
+                    "stand-in: the other roles over 5 s"
+                );
+            }
+        }
+        None => *last = Some(now),
+    }
+}
+
+/// The other roles' stand-ins over the same 5 s, recorded and found no image:
+/// Radiance, Air and Miss in that order. Before every role looked up promoted
+/// images, a role whose images were promoted failed here silently, as the
+/// resolve did before 4b45fe80.
+static AMBIENT_ROLE_COUNTS: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+
+/// Index of a role other than the resolve in [`AMBIENT_ROLE_COUNTS`].
+fn ambient_role_index(role: crate::ambient::Role) -> Option<usize> {
+    use crate::ambient::Role;
+    match role {
+        Role::Resolve => None,
+        Role::Radiance => Some(0),
+        Role::Air => Some(1),
+        Role::Miss => Some(2),
+    }
+}
+
+/// A stand-in of `role` other than the resolve, recorded (`ran`) or not. Logged
+/// with the resolve's line ([`ambient_count`]).
+fn ambient_role_count(role: crate::ambient::Role, ran: bool) {
+    if let Some(i) = ambient_role_index(role) {
+        AMBIENT_ROLE_COUNTS[i][usize::from(!ran)].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Resolve before taking a dynamic slot. A refused upload leaves the
 /// entry vacant, while an ordinary missing or read-only copy gets a null.
 #[inline]
@@ -7330,7 +7398,10 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
             // (`LARP_DROP_UNBUILT_RT=0` runs it).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            // (A listed program translated with the query stubs traces nothing: not a walk.)
+            let stubbed = larp_shader::emit::ray_query_stub()
+                && u64::from_str_radix(&stage.shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed);
+            if plan.memory && !plan.structures && !stubbed && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
             STORES.set(t.stores);
@@ -8655,6 +8726,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            return;
+        }
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -8667,6 +8741,9 @@ impl State {
         let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
         if clamped {
             warn_clamped_dispatch(self.pipeline, groups, [x, y, z]);
+        }
+        if ![x, y, z].contains(&0) && self.miss_replaced_here(list, p) {
+            return;
         }
         #[cfg(feature = "diagnostics")]
         if threads {
@@ -8720,6 +8797,416 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        // The stand-in for the indirect light (`crate::ambient`): its passes set
+        // their own root signature and pipeline, so the next bind sets the
+        // title's again.
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient) {
+            let resolve = role == crate::ambient::Role::Resolve;
+            if resolve {
+                ambient_count(0);
+            }
+            if crate::ambient::on(role) && ![x, y, z].contains(&0) {
+                // Water's miss rays are left alone on purpose: not a failure.
+                let counted = role != crate::ambient::Role::Miss || {
+                    let layer = self.miss_layer(p);
+                    layer == crate::ambient::MISS_OPAQUE
+                        || (crate::ambient::specular_alpha() && layer == crate::ambient::MISS_ALPHA)
+                };
+                let ran = self.ambient(list, p, role);
+                if ran {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+                if resolve {
+                    ambient_count(if ran { 2 } else { 3 });
+                } else if counted {
+                    ambient_role_count(role, ran);
+                }
+            }
+        }
+    }
+
+    /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first
+    /// root constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if unknown.
+    /// (From VIctory-Hydra.)
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
+    /// surfaces, left out (VIctory-Hydra's `sky_miss_left_out`; `raymiss=1` in
+    /// `LARP_AMBIENT_LIVE` or `LARP_RAYMISS_KEEP=1`: run). Without the ray-tracing structures
+    /// nearly every ray the screen-space march does not resolve reaches it and gets the sky's
+    /// light: on floors seen at a grazing angle, a white grain the title's denoiser cannot smooth
+    /// (Jason's house). Left out, those rays keep what the screen-space passes found. Water's
+    /// are kept.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        crate::ambient::skip_sky_miss()
+            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// A kept miss program (`raymiss=1`) of opaque or transparent surfaces,
+    /// bound, whose every texel but the sky's the reflections' stand-in
+    /// replaces (`crate::ambient::miss_replaced`): the stand-in is recorded in
+    /// the program's place and the program is not run. True if so (the
+    /// dispatch is done with); false, with nothing recorded, if the program is
+    /// to run as before (its stand-in then follows it, as before).
+    fn miss_replaced_here(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        use crate::ambient::{MISS_ALPHA, MISS_OPAQUE, Role};
+        if p.stages.first().and_then(|s| s.shader.ambient) != Some(Role::Miss)
+            || !crate::ambient::miss_replaced()
+            || !crate::ambient::on(Role::Miss)
+        {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        if !(layer == MISS_OPAQUE || (crate::ambient::specular_alpha() && layer == MISS_ALPHA)) {
+            return false;
+        }
+        if !self.ambient(list, p, Role::Miss) {
+            return false;
+        }
+        once!("reflections' miss program left out where the stand-in replaces it (replaced=0 in LARP_AMBIENT_LIVE runs it)");
+        // The stand-in set its own root signature and pipeline.
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        inc_dispatched();
+        true
+    }
+
+    /// The stand-in for the indirect light after a dispatch of `p`
+    /// (`crate::ambient`). Whether it recorded anything. Ported from
+    /// VIctory-Hydra's (commit 60d36c72): the reflections' role (`Miss`) is
+    /// left out, and the views are the host heap's mirrors of the title's
+    /// slots (`HostHeap::mirror`).
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        let Some(stage) = p.stages.first() else {
+            return false;
+        };
+        let t = stage.translated();
+        // Which surfaces the miss program's rays are of (its first root
+        // constant): water's reflections are left as they are (the depth
+        // here is of what lies under it); the alpha layer unless
+        // LARP_AMBIENT_SPECULAR_ALPHA=0 (Hydra).
+        let layer = if role == Role::Miss { self.miss_layer(p) } else { 0 };
+        if role == Role::Miss
+            && !(layer == crate::ambient::MISS_OPAQUE
+                || (crate::ambient::specular_alpha() && layer == crate::ambient::MISS_ALPHA))
+        {
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
+        // The host slot of a title table entry the program reads (made from
+        // the title's record), with its resource's description.
+        let at_slot = |kind: ResourceType, slot: u8, offset: u32| -> Option<(View, u32, &'static crate::descriptor::host::HostHeap)> {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let handle = table + u64::from(offset) * 4;
+            let heap = self.heap_of(handle).filter(|h| !h.samplers())?;
+            let host = heap.host()?;
+            let index = heap.index(handle)?;
+            // Every role, not only the resolve: a promoted image bypasses the
+            // standing list for each of them alike, and the host heap's mirror
+            // then misses it (docs/ambient-resolve-regression.md).
+            if offset.is_multiple_of(8) {
+                let entry = offset / 8;
+                let (singles, bundle) = match kind {
+                    ResourceType::Uav => (&stage.promoted_table_uavs, &stage.promoted_uav_bundle),
+                    _ => (&stage.promoted_table_srvs, &stage.promoted_bundle),
+                };
+                let shape = singles
+                    .iter()
+                    .find_map(|&(_, s, e, shape, _)| ((s, e) == (slot, entry)).then_some(shape))
+                    .or_else(|| {
+                        bundle.as_ref()?.entries.iter().find_map(|&(_, _, s, e, shape)| {
+                            ((s, e) == (slot, entry)).then_some(shape)
+                        })
+                    });
+                if let Some(encoded_shape) = shape {
+                    // Promoted bindings bypass the standing list. Reuse the staged
+                    // descriptor or the list-owned source of the promoted binding.
+                    use crate::descriptor::{DecodedRecord, record_from_words, stage};
+                    let heap_key = std::ptr::from_ref(heap) as usize;
+                    if self.heaps[0] == 0 || !std::ptr::eq(heap, crate::descriptor::heap(self.heaps[0] as This)) {
+                        return None;
+                    }
+                    let record = table_record(table, entries_in(heap, table), entry);
+                    let DecodedRecord::Staged(record) = record_from_words(record)? else {
+                        return None;
+                    };
+                    let (shape, cache_shape) = if kind == ResourceType::Uav {
+                        let uav_shape = (encoded_shape & 0x3F) | crate::descriptor::host::UAV_SHAPE;
+                        (uav_shape, uav_shape)
+                    } else {
+                        (encoded_shape & 0x7F, encoded_shape)
+                    };
+                    if self.last_staged_heap.0 == heap_key && self.last_staged_heap.1.is_some()
+                        && let Some(taken) = stage::find(&record, &self.live)
+                        && host.slot_shape(taken.index()) == shape
+                    {
+                        return Some((taken.view().clone(), taken.index(), host));
+                    }
+                    let cached = self.table_srv_slot_cache.get(&(heap_key, record.i, record.generation, cache_shape))?;
+                    let view = crate::descriptor::view_of_record(&record)?;
+                    return Some((view, cached.slot, host));
+                }
+            }
+            if index < host.count()
+                && let Some(view) = host.mirror(index, handle, true)
+            {
+                return Some((view, index, host));
+            }
+            // Past the host heap's end (NVIDIA cap) or not mirrored: the host
+            // slot the stage's list for this table holds at the entry, built
+            // at this bind ([`State::stand`]), with the title's record view.
+            let s = self.table_slots[1].get(usize::from(slot)).filter(|s| s.table == table)?;
+            let built: &Built = match s.described {
+                Described::Transient(_) => &s.built,
+                Described::Persistent(i) => self.persistent.get(&i)?,
+                _ => return None,
+            };
+            if !built.made {
+                return None;
+            }
+            let word = *built.words.get((offset / 8) as usize)?;
+            if word == host.title_null() || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
+                return None;
+            }
+            let view = crate::descriptor::view(table + u64::from(offset / 8) * 32)?;
+            Some((view, word, host))
+        };
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let (view, index, host) = at_slot(kind, slot, offset)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match view {
+                View::Shader(r, _) | View::Unordered(r, ..) => r,
+                _ => return None,
+            };
+            let res = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live resource.
+            let desc = unsafe { res.GetDesc() };
+            Some((desc, host.gpu_handle(index)))
+        };
+        // A depth-stencil texture's view of its stencil plane is no depth.
+        let stencil_at = |(slot, offset): (u8, u32)| {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4);
+            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+            match view {
+                Some(View::Shader(_, Some(d))) => {
+                    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+                }
+                _ => false,
+            }
+        };
+        let depth_like = |d: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                        | DXGI_FORMAT_R24G8_TYPELESS
+                        | DXGI_FORMAT_D24_UNORM_S8_UINT
+                )
+        };
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Miss => MISS_LIGHT,
+            Role::Air => AIR,
+        };
+        // The first entry of `kind` the program reads whose resource fits.
+        let scan = |kind: ResourceType, fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+            t.used
+                .iter()
+                .filter(|u| u.kind == kind && u.root == RootType::Table)
+                .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
+                .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
+                .find(|(d, _)| fits(d))
+        };
+        // Variants of the miss program bind the rays' image elsewhere than
+        // the usual place: the first 2D R11G11B10 image they write (Hydra).
+        let image = match role {
+            Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
+                scan(ResourceType::Uav, &|d| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26)
+            }),
+            _ => entry(ResourceType::Uav, at),
+        };
+        // A 32-bit depth of twice the rays' image each way: the picture's.
+        let picture_depth = |d: &D3D12_RESOURCE_DESC, of: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                )
+                && d.Width.abs_diff(of.Width * 2) <= 1
+                && u64::from(d.Height).abs_diff(u64::from(of.Height) * 2) <= 1
+        };
+        // The optional neutral probe pass (`LARP_PROBE_NEUTRAL`).
+        if role == Role::Resolve
+            && crate::ambient::neutral_level().is_some()
+            && let Some((desc, handle)) = image.as_ref()
+            && at_slot(ResourceType::Uav, at.0, at.1).is_some_and(|(v, ..)| match crate::descriptor::host::placed_texture(&v).unwrap_or(v) {
+                View::Unordered(_, _, words) => crate::ambient::neutral_uav(words.as_ref()),
+                _ => false,
+            })
+            && crate::ambient::neutral_after(list, role, desc, *handle)
+        {
+            return true;
+        }
+        let depth = match role {
+            Role::Resolve => (if stencil_at(DEPTH) { None } else { entry(ResourceType::Srv, DEPTH) }).or_else(|| {
+                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                t.used
+                    .iter()
+                    .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                    .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
+                    .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                    .find(|(d, _)| depth_like(d) && size == Some((d.Width, d.Height)))
+            }),
+            Role::Miss => {
+                let of = image.as_ref().map(|(d, _)| *d);
+                (if stencil_at(MISS_DEPTH) { None } else { entry(ResourceType::Srv, MISS_DEPTH) })
+                    .filter(|(d, _)| of.as_ref().is_some_and(|of| picture_depth(d, of)))
+                    .or_else(|| {
+                        let of = of?;
+                        scan(ResourceType::Srv, &|d| picture_depth(d, &of))
+                    })
+            }
+            _ => image,
+        };
+        // The rays' image alone, for a miss program whose tables hold no
+        // depth of the picture (`crate::ambient::without_depth`, only with
+        // LARP_AMBIENT_SPECULAR_BOUND=1).
+        let without_depth = |of: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE| {
+            role == Role::Miss
+                && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && of.Format.0 == 26
+                && crate::ambient::without_depth(list, &Views {
+                    image,
+                    depth: image,
+                    size: [of.Width as u32, of.Height],
+                    slices: 1,
+                    depth_size: [of.Width as u32, of.Height],
+                })
+        };
+        if role == Role::Miss && (image.is_none() || depth.is_none()) {
+            let bound = image.is_some_and(|(of, image)| without_depth(&of, image));
+            crate::ambient::note_miss(if bound { MissNote::Bound } else { MissNote::NotReady });
+            if !bound {
+                // Once per program (16 at most): what its tables hold.
+                static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() < 16 && !seen.iter().any(|s| **s == *p.name) {
+                    seen.push(p.name.to_string());
+                    let held: Vec<String> = t
+                        .used
+                        .iter()
+                        .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Uav | ResourceType::Srv))
+                        .map(|u| {
+                            let at = (u.slot, u.table_offset_dwords);
+                            match entry(u.kind, at) {
+                                Some((d, _)) => format!("{:?}{:?} {}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.Format.0, d.Dimension.0),
+                                None => format!("{:?}{:?} -", u.kind, at),
+                            }
+                        })
+                        .collect();
+                    tracing::warn!(program = %p.name, tables = %held.join("; "), "reflections stand-in: a miss program whose rays' image or depth was not found");
+                }
+            }
+            return bound;
+        }
+        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            // Once per role: what the program's tables hold, to find its image.
+            static SEEN: std::sync::Mutex<Vec<Role>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&role) {
+                seen.push(role);
+                let held: Vec<String> = t
+                    .used
+                    .iter()
+                    .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Uav | ResourceType::Srv))
+                    .map(|u| {
+                        let at = (u.slot, u.table_offset_dwords);
+                        match entry(u.kind, at) {
+                            Some((d, _)) => {
+                                format!("{:?}{:?} {}x{}x{} f{} dim{}", u.kind, at, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Dimension.0)
+                            }
+                            None => format!("{:?}{:?} -", u.kind, at),
+                        }
+                    })
+                    .collect();
+                tracing::warn!(?role, program = %p.name, tables = %held.join("; "), "no stand-in for the indirect light: other tables");
+            }
+            return false;
+        };
+        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
+        let format = if role == Role::Resolve { 42 } else { 26 };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        // The miss program's image is of half the picture's size, its depth
+        // (32-bit) of the whole.
+        let sizes = match role {
+            Role::Miss => picture_depth(&seen, &of),
+            _ => (seen.Width, seen.Height) == (of.Width, of.Height),
+        };
+        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+            static TOLD: AtomicU64 = AtomicU64::new(0);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(?role, program = %p.name, format = of.Format.0, image = ?(of.Width, of.Height), depth = ?(seen.Width, seen.Height, seen.Format.0), "no stand-in for the indirect light: another image");
+            }
+            if without_depth(&of, image) {
+                crate::ambient::note_miss(MissNote::Bound);
+                return true;
+            }
+            if role == Role::Miss {
+                crate::ambient::note_miss(MissNote::NotReady);
+            }
+            return false;
+        }
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        let ran = crate::ambient::after(list, role, &Views {
+            image,
+            depth,
+            size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            depth_size: [seen.Width as u32, seen.Height],
+        });
+        if ran && RAN.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(?role, width = of.Width, height = of.Height, "stand-in for the indirect light: first pass recorded");
+        }
+        if ran && role == Role::Miss {
+            crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        ran
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -13499,6 +13986,10 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (raymiss=1 in LARP_AMBIENT_LIVE runs it)");
+            return false;
+        }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.take_indirect(&mut self.indirect_args_pin, arguments, len, Asker::Indirect) else {
             setup_failed("arguments outside title buffers");
@@ -13728,6 +14219,9 @@ impl State {
             why("prepare failed");
             return false;
         }
+        if kind == DISPATCH && self.miss_replaced_here(list, p) {
+            return true;
+        }
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
         }
@@ -13805,6 +14299,27 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        // The stand-in for the indirect light after an indirect dispatch of
+        // its programs too: the direct hook alone saw only some of the resolves.
+        if kind == DISPATCH
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+        {
+            let resolve = role == crate::ambient::Role::Resolve;
+            if resolve {
+                ambient_count(1);
+            }
+            if crate::ambient::on(role) {
+                if self.ambient(list, p, role) {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    if resolve {
+                        ambient_count(2);
+                    }
+                } else if resolve {
+                    ambient_count(3);
+                }
+            }
+        }
         if kind == DISPATCH {
             inc_dispatched();
         } else {

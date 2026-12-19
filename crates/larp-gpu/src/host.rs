@@ -2609,6 +2609,49 @@ impl DeviceFailure {
     }
 }
 
+/// Turns the translator's ray-query stubs on (`larp_shader::emit::set_ray_query_stub`) when
+/// `device` cannot run inline ray queries (ray-tracing tier below 1.1: GTX 16 cards, DXR in
+/// the driver's software path). Without them every program of the sites table would make a
+/// pipeline the driver refuses, and its dispatches would be dropped, leaving its outputs
+/// stale (see-through walls, light floods, colour speckles). `LARP_RT_STUB=off` keeps the
+/// old behaviour; `LARP_RT_STUB=on` forces the stubs on any device (for comparison).
+fn set_ray_query_stub_for(device: &ID3D12Device) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    let below = tier < D3D12_RAYTRACING_TIER_1_1.0;
+    let asked = std::env::var("LARP_RT_STUB").unwrap_or_default().trim().to_ascii_lowercase();
+    let on = match asked.as_str() {
+        "off" | "0" | "false" => false,
+        "on" | "1" | "true" => true,
+        _ => below,
+    };
+    larp_shader::emit::set_ray_query_stub(on);
+    if on {
+        let hits = larp_shader::emit::ray_query_stub_hit_list();
+        let hits = if hits.first() == Some(&u64::MAX) {
+            "all".to_owned()
+        } else if hits.is_empty() {
+            "none".to_owned()
+        } else {
+            hits.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
+        };
+        tracing::info!(
+            tier = format_args!("{}.{}", tier / 10, tier % 10),
+            hits = %hits,
+            "host ray tracing: inline ray queries stubbed (LARP_RT_STUB): the traced programs run, \
+             every query misses except in the programs LARP_RT_STUB_HIT lists"
+        );
+    }
+}
+
 fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
     initialize_once(&HOST, || {
         crate::ownedslab::log_mode();
@@ -3070,6 +3113,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             }
         };
         let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
+        set_ray_query_stub_for(&device);
         let (driver_umd, release) = driver_labels(desc.VendorId, umd);
         if usage == HostUse::Gameplay && umd.is_some_and(|v| v != 0) {
             let version = release.as_ref().map_or_else(|| driver_umd.clone(), |v| format!("{driver_umd} (NVIDIA {v})"));
